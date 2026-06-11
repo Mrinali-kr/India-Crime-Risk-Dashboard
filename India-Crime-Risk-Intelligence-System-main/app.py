@@ -5,6 +5,13 @@ import json
 import ollama
 import cv2
 import numpy as np
+from deepface import DeepFace
+import pickle
+import os
+import uuid
+import io
+from PIL import Image, ImageFilter, ImageEnhance
+from numpy.linalg import norm
 
 from sklearn.ensemble import RandomForestRegressor
 from PIL import Image
@@ -225,7 +232,7 @@ page = st.sidebar.radio(
         "Crime Forecast Map",
         "Crime Intelligence Report",
         "AI Crime Chatbot",
-        "Crowd Risk Detection",
+        "Face Recognition Search",
         "Dataset Explorer"
     ]
 )
@@ -708,65 +715,572 @@ RULES:
 
         st.chat_message("assistant").write(response)
         
-#-------------------
-#Crowd Control CV
-#---------------------
-elif page == "Crowd Risk Detection":
+# ====================================================
+# FACE RECOGNITION SEARCH 
+# ====================================================
 
-    st.header("Crowd Risk Detection")
-    st.caption("Computer Vision module for person detection and crowd-risk estimation from uploaded public-scene images")
+elif page == "Face Recognition Search":
 
-    uploaded_file = st.file_uploader(
-        "Upload a public scene image",
-        type=["jpg", "jpeg", "png"]
-    )
+    st.header("Face Recognition Search")
+    st.caption("Register criminals into the database and identify faces in uploaded images")
 
-    if uploaded_file is not None:
-        image = Image.open(uploaded_file).convert("RGB")
-        image_np = np.array(image)
+    # --------------------------------------------------
+    # DATABASE HELPERS
+    # --------------------------------------------------
 
-        st.subheader("Uploaded Image")
-        st.image(image, use_container_width=True)
+    DB_PATH = "faces_db.pkl"
 
-        # OpenCV HOG person detector
-        hog = cv2.HOGDescriptor()
-        hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+    def load_face_db():
+        if os.path.exists(DB_PATH):
+            with open(DB_PATH, "rb") as f:
+                return pickle.load(f)
+        return []
 
-        # Resize for more stable detection speed
-        resized = cv2.resize(image_np, None, fx=0.8, fy=0.8)
-        boxes, weights = hog.detectMultiScale(
-            resized,
-            winStride=(8, 8),
-            padding=(8, 8),
-            scale=1.05
+    def save_face_db(db):
+        with open(DB_PATH, "wb") as f:
+            pickle.dump(db, f)
+
+
+    def enhance_image(img_bgr):
+        h, w = img_bgr.shape[:2]
+        if w < 800:
+            scale = 800 / w
+            img_bgr = cv2.resize(img_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        img_bgr = cv2.fastNlMeansDenoisingColored(img_bgr, None, 10, 10, 7, 21)
+        sharpen_kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
+        img_bgr = cv2.filter2D(img_bgr, -1, sharpen_kernel)
+        lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        l = clahe.apply(l)
+        lab = cv2.merge((l, a, b))
+        img_bgr = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+        return img_bgr
+
+    def detect_faces_multi_backend(img_path):
+        backends = ["retinaface", "mtcnn", "opencv", "ssd"]
+        best_result = []
+        for backend in backends:
+            try:
+                result = DeepFace.extract_faces(
+                    img_path=img_path,
+                    detector_backend=backend,
+                    enforce_detection=False,
+                    align=True
+                )
+                valid = [f for f in result if f.get("confidence", 1) > 0.5]
+                if len(valid) > len(best_result):
+                    best_result = valid
+                if len(best_result) >= 1:
+                    break
+            except Exception:
+                continue
+        return best_result
+
+    def get_embedding(img_bgr):
+        temp_path = f"temp_emb_{uuid.uuid4().hex}.jpg"
+        try:
+            enhanced = enhance_image(img_bgr.copy())
+            cv2.imwrite(temp_path, enhanced)
+            result = DeepFace.represent(
+                img_path=temp_path,
+                model_name="Facenet512",
+                detector_backend="retinaface",
+                enforce_detection=False
+            )
+            return result[0]["embedding"]
+        except Exception:
+            return None
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    def best_score_against_person(query_embedding, person):
+        best = 0
+        q = np.array(query_embedding)
+        embeddings = person.get("embeddings", [person.get("embedding")])
+        for emb in embeddings:
+            if emb is None:
+                continue
+            db = np.array(emb)
+            sim = np.dot(db, q) / (norm(db) * norm(q) + 1e-10)
+            score = round(sim * 100, 1)
+            if score > best:
+                best = score
+        return best
+
+    # --------------------------------------------------
+    # TABS
+    # --------------------------------------------------
+
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "📋 Register Face",
+        "📦 Bulk Upload",
+        "🗄️ Manage Database",
+        "🔍 Identify Faces"
+    ])
+
+    # ==================================================
+    # TAB 1 — REGISTER SINGLE PERSON
+    # ==================================================
+    with tab1:
+
+        st.subheader("Register a Criminal")
+        st.caption("Upload up to 3 photos — different angles and lighting improves accuracy.")
+
+        col_form, col_preview = st.columns([1, 1])
+
+        with col_form:
+            reg_name  = st.text_input("Full Name", key="reg_name")
+            reg_id    = st.text_input("Criminal ID (e.g. CR-001)", key="reg_id")
+            reg_crime = st.selectbox("Crime Type", [
+                "Murder", "Robbery", "Assault", "Theft",
+                "Drug Trafficking", "Cybercrime", "Fraud",
+                "Kidnapping", "Other"
+            ], key="reg_crime")
+            reg_notes = st.text_area("Notes (last seen, description, etc.)", key="reg_notes")
+            reg_photos = st.file_uploader(
+                "Upload Photos (1–3)",
+                type=["jpg","jpeg","png"],
+                accept_multiple_files=True,
+                key="reg_uploader"
+            )
+
+        with col_preview:
+            if reg_photos:
+                st.caption(f"{len(reg_photos)} photo(s) selected")
+                pcols = st.columns(min(len(reg_photos), 3))
+                for i, p in enumerate(reg_photos[:3]):
+                    with pcols[i]:
+                        st.image(p, caption=f"Photo {i+1}", use_container_width=True)
+
+        if st.button("➕ Register to Database", use_container_width=True, key="btn_register"):
+            if not reg_name or not reg_id or not reg_photos:
+                st.warning("Please fill in Name, Criminal ID and upload at least one photo.")
+            elif len(reg_photos) > 3:
+                st.warning("Maximum 3 photos allowed.")
+            else:
+                try:
+                    with st.spinner(f"Extracting embeddings from {len(reg_photos)} photo(s)..."):
+                        embeddings = []
+                        failed = 0
+                        for photo in reg_photos:
+                            img = Image.open(photo).convert("RGB")
+                            img_bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+                            emb = get_embedding(img_bgr)
+                            if emb is not None:
+                                embeddings.append(emb)
+                            else:
+                                failed += 1
+
+                        if len(embeddings) == 0:
+                            st.error("No faces detected in any uploaded photo. Please try clearer images.")
+                        else:
+                            first_img = Image.open(reg_photos[0]).convert("RGB")
+                            first_bgr = cv2.cvtColor(np.array(first_img), cv2.COLOR_RGB2BGR)
+                            _, enc = cv2.imencode(".jpg", first_bgr)
+
+                            face_db = load_face_db()
+                            face_db.append({
+                                "name":       reg_name,
+                                "id":         reg_id,
+                                "crime":      reg_crime,
+                                "notes":      reg_notes,
+                                "embeddings": embeddings,
+                                "photo":      enc.tobytes()
+                            })
+                            save_face_db(face_db)
+
+                            msg = f"✅ {reg_name} ({reg_id}) registered with {len(embeddings)} photo(s)."
+                            if failed > 0:
+                                msg += f" ({failed} skipped — no face detected)"
+                            st.success(msg)
+                except Exception as e:
+                    st.error(f"Registration error: {e}")
+
+    # ==================================================
+    # TAB 2 — BULK UPLOAD
+    # ==================================================
+    with tab2:
+
+        st.subheader("Bulk Register Multiple People")
+        st.caption("Upload many photos at once. Name each file as: `FullName_CriminalID.jpg` — e.g. `John_Doe_CR001.jpg`")
+
+        st.info(
+            "**File naming format:** `Firstname_Lastname_ID.jpg`\n\n"
+            "Examples: `Steve_Jobs_CR001.jpg`, `John_Doe_CR002.jpg`\n\n"
+            "The system will group files with the same ID together as multiple photos of one person."
         )
 
-        detected_count = len(boxes)
+        bulk_crime = st.selectbox("Crime Type (applies to all)", [
+            "Murder", "Robbery", "Assault", "Theft",
+            "Drug Trafficking", "Cybercrime", "Fraud",
+            "Kidnapping", "Other"
+        ], key="bulk_crime")
 
-        # Draw boxes
-        output = resized.copy()
-        for (x, y, w, h) in boxes:
-            cv2.rectangle(output, (x, y), (x + w, y + h), (0, 255, 0), 2)
+        bulk_notes = st.text_input("Notes (applies to all, optional)", key="bulk_notes")
 
-        st.subheader("Detection Output")
-        st.image(output, caption=f"Detected persons: {detected_count}", use_container_width=True)
+        bulk_photos = st.file_uploader(
+            "Upload All Photos",
+            type=["jpg","jpeg","png"],
+            accept_multiple_files=True,
+            key="bulk_uploader"
+        )
 
-        # Simple crowd-risk heuristic
-        if detected_count >= 20:
-            risk_level = "High"
-        elif detected_count >= 8:
-            risk_level = "Medium"
-        elif detected_count >= 4:
-            risk_level = "Low"
+        if bulk_photos:
+            st.caption(f"{len(bulk_photos)} file(s) selected")
+
+            # Parse filenames → group by ID
+            grouped = {}
+            parse_errors = []
+            for photo in bulk_photos:
+                parts = os.path.splitext(photo.name)[0].split("_")
+                if len(parts) < 2:
+                    parse_errors.append(photo.name)
+                    continue
+                crim_id   = parts[-1]
+                crim_name = " ".join(parts[:-1]).replace("_", " ")
+                if crim_id not in grouped:
+                    grouped[crim_id] = {"name": crim_name, "photos": []}
+                grouped[crim_id]["photos"].append(photo)
+
+            if parse_errors:
+                st.warning(f"Could not parse these filenames (skipped): {', '.join(parse_errors)}")
+
+            if grouped:
+                st.subheader("Detected Entries")
+                for cid, data in grouped.items():
+                    st.write(f"**{data['name']}** (ID: `{cid}`) — {len(data['photos'])} photo(s)")
+
+                if st.button("📦 Register All to Database", use_container_width=True, key="btn_bulk"):
+                    face_db = load_face_db()
+                    success_count = 0
+                    fail_count = 0
+
+                    progress = st.progress(0)
+                    status   = st.empty()
+
+                    total = len(grouped)
+                    for i, (cid, data) in enumerate(grouped.items()):
+                        status.text(f"Processing {data['name']}...")
+                        embeddings = []
+
+                        for photo in data["photos"]:
+                            img = Image.open(photo).convert("RGB")
+                            img_bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+                            emb = get_embedding(img_bgr)
+                            if emb is not None:
+                                embeddings.append(emb)
+
+                        if len(embeddings) == 0:
+                            fail_count += 1
+                        else:
+                            first_img = Image.open(data["photos"][0]).convert("RGB")
+                            first_bgr = cv2.cvtColor(np.array(first_img), cv2.COLOR_RGB2BGR)
+                            _, enc = cv2.imencode(".jpg", first_bgr)
+
+                            face_db.append({
+                                "name":       data["name"],
+                                "id":         cid,
+                                "crime":      bulk_crime,
+                                "notes":      bulk_notes,
+                                "embeddings": embeddings,
+                                "photo":      enc.tobytes()
+                            })
+                            success_count += 1
+
+                        progress.progress((i + 1) / total)
+
+                    save_face_db(face_db)
+                    status.empty()
+                    progress.empty()
+                    st.success(f"✅ Bulk registration complete: {success_count} registered, {fail_count} failed.")
+
+    # ==================================================
+    # TAB 3 — MANAGE DATABASE (view / edit / delete)
+    # ==================================================
+    with tab3:
+
+        st.subheader("Database Management")
+
+        face_db = load_face_db()
+
+        if len(face_db) == 0:
+            st.info("No faces registered yet.")
         else:
-            risk_level = "No clear pedestrian crowd detected"
+            st.caption(f"{len(face_db)} person(s) in database")
 
-        col1, col2 = st.columns(2)
-        col1.metric("Detected Persons", detected_count)
-        col2.metric("Crowd Risk Level", risk_level)
+            # Search/filter
+            search_filter = st.text_input("🔎 Filter by name or ID", key="db_filter")
+            filtered_db = [
+                (i, p) for i, p in enumerate(face_db)
+                if search_filter.lower() in p["name"].lower() or search_filter.lower() in p["id"].lower()
+            ] if search_filter else list(enumerate(face_db))
 
+            st.divider()
 
-    
+            for orig_idx, person in filtered_db:
+
+                with st.container(border=True):
+
+                    col_img, col_info, col_actions = st.columns([1, 2, 1])
+
+                    with col_img:
+                        db_img = Image.open(io.BytesIO(person["photo"]))
+                        st.image(db_img, use_container_width=True)
+                        n_photos = len(person.get("embeddings", [person.get("embedding", None)]))
+                        st.caption(f"{n_photos} photo(s) registered")
+
+                    with col_info:
+                        st.markdown(f"### {person['name']}")
+                        st.markdown(f"**ID:** {person['id']}")
+                        st.markdown(f"**Crime:** {person['crime']}")
+                        st.markdown(f"**Notes:** {person['notes'] or '—'}")
+
+                    with col_actions:
+
+                        # --- EDIT ---
+                        with st.expander("✏️ Edit"):
+                            new_name  = st.text_input("Name",  value=person["name"],  key=f"edit_name_{orig_idx}")
+                            new_id    = st.text_input("ID",    value=person["id"],    key=f"edit_id_{orig_idx}")
+                            new_crime = st.selectbox("Crime", [
+                                "Murder", "Robbery", "Assault", "Theft",
+                                "Drug Trafficking", "Cybercrime", "Fraud",
+                                "Kidnapping", "Other"
+                            ], index=["Murder","Robbery","Assault","Theft","Drug Trafficking","Cybercrime","Fraud","Kidnapping","Other"].index(person["crime"]) if person["crime"] in ["Murder","Robbery","Assault","Theft","Drug Trafficking","Cybercrime","Fraud","Kidnapping","Other"] else 8,
+                            key=f"edit_crime_{orig_idx}")
+                            new_notes = st.text_area("Notes", value=person["notes"], key=f"edit_notes_{orig_idx}")
+
+                            # Optional: add more photos
+                            extra_photos = st.file_uploader(
+                                "Add more photos (optional)",
+                                type=["jpg","jpeg","png"],
+                                accept_multiple_files=True,
+                                key=f"edit_photos_{orig_idx}"
+                            )
+
+                            if st.button("💾 Save Changes", key=f"save_{orig_idx}", use_container_width=True):
+                                face_db[orig_idx]["name"]  = new_name
+                                face_db[orig_idx]["id"]    = new_id
+                                face_db[orig_idx]["crime"] = new_crime
+                                face_db[orig_idx]["notes"] = new_notes
+
+                                if extra_photos:
+                                    with st.spinner("Adding new photos..."):
+                                        for photo in extra_photos:
+                                            img = Image.open(photo).convert("RGB")
+                                            img_bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+                                            emb = get_embedding(img_bgr)
+                                            if emb is not None:
+                                                face_db[orig_idx].setdefault("embeddings", []).append(emb)
+
+                                save_face_db(face_db)
+                                st.success("✅ Saved!")
+                                st.rerun()
+
+                        # --- DELETE ---
+                        if st.button("🗑️ Delete", key=f"del_{orig_idx}", use_container_width=True, type="primary"):
+                            if f"confirm_del_{orig_idx}" not in st.session_state:
+                                st.session_state[f"confirm_del_{orig_idx}"] = True
+                                st.rerun()
+
+                        if st.session_state.get(f"confirm_del_{orig_idx}"):
+                            st.warning(f"Delete **{person['name']}**?")
+                            c1, c2 = st.columns(2)
+                            with c1:
+                                if st.button("Yes", key=f"yes_del_{orig_idx}", use_container_width=True):
+                                    face_db.pop(orig_idx)
+                                    save_face_db(face_db)
+                                    del st.session_state[f"confirm_del_{orig_idx}"]
+                                    st.success("Deleted.")
+                                    st.rerun()
+                            with c2:
+                                if st.button("No", key=f"no_del_{orig_idx}", use_container_width=True):
+                                    del st.session_state[f"confirm_del_{orig_idx}"]
+                                    st.rerun()
+
+            st.divider()
+            st.subheader("⚠️ Danger Zone")
+            if st.button("🗑️ Clear Entire Database", use_container_width=True):
+                if "confirm_clear" not in st.session_state:
+                    st.session_state["confirm_clear"] = True
+                    st.rerun()
+
+            if st.session_state.get("confirm_clear"):
+                st.error("This will delete ALL registered faces. Are you sure?")
+                c1, c2 = st.columns(2)
+                with c1:
+                    if st.button("Yes, clear all", key="yes_clear", use_container_width=True):
+                        save_face_db([])
+                        del st.session_state["confirm_clear"]
+                        st.success("Database cleared.")
+                        st.rerun()
+                with c2:
+                    if st.button("Cancel", key="no_clear", use_container_width=True):
+                        del st.session_state["confirm_clear"]
+                        st.rerun()
+
+    # ==================================================
+    # TAB 4 — IDENTIFY FACES
+    # ==================================================
+    with tab4:
+
+        st.subheader("Identify Faces in an Image")
+        st.caption("Upload any image — crowd, CCTV frame, photo. Matched faces will be highlighted in green.")
+
+        face_db = load_face_db()
+
+        if len(face_db) == 0:
+            st.warning("Database is empty. Please register at least one face first.")
+        else:
+            search_photo = st.file_uploader(
+                "Upload Image to Scan",
+                type=["jpg","jpeg","png"],
+                key="search_uploader"
+            )
+
+            if search_photo:
+
+                temp_search   = f"temp_search_{uuid.uuid4().hex}.jpg"
+                temp_enhanced = f"temp_enhanced_{uuid.uuid4().hex}.jpg"
+
+                try:
+                    with st.spinner("Enhancing image and scanning for faces..."):
+
+                        img = Image.open(search_photo).convert("RGB")
+                        img_np_orig  = np.array(img)
+                        img_bgr_orig = cv2.cvtColor(img_np_orig, cv2.COLOR_RGB2BGR)
+                        img_bgr_enhanced = enhance_image(img_bgr_orig.copy())
+
+                        cv2.imwrite(temp_search,   img_bgr_orig)
+                        cv2.imwrite(temp_enhanced, img_bgr_enhanced)
+
+                        detected_faces = detect_faces_multi_backend(temp_enhanced)
+
+                        orig_h, orig_w = img_bgr_orig.shape[:2]
+                        enh_h,  enh_w  = img_bgr_enhanced.shape[:2]
+                        scale_x = orig_w / enh_w
+                        scale_y = orig_h / enh_h
+
+                        matches_found = []
+
+                        for face_obj in detected_faces:
+
+                            facial_area = face_obj["facial_area"]
+                            x = max(0, int(facial_area["x"] * scale_x))
+                            y = max(0, int(facial_area["y"] * scale_y))
+                            w = int(facial_area["w"] * scale_x)
+                            h = int(facial_area["h"] * scale_y)
+
+                            if w < 20 or h < 20:
+                                continue
+
+                            ex = max(0, int(facial_area["x"]))
+                            ey = max(0, int(facial_area["y"]))
+                            ew = int(facial_area["w"])
+                            eh = int(facial_area["h"])
+                            face_crop_enhanced = img_bgr_enhanced[ey:ey+eh, ex:ex+ew]
+
+                            if face_crop_enhanced.size == 0:
+                                continue
+
+                            face_crop_path = f"temp_face_{uuid.uuid4().hex}.jpg"
+                            cv2.imwrite(face_crop_path, face_crop_enhanced)
+
+                            try:
+                                face_result = DeepFace.represent(
+                                    img_path=face_crop_path,
+                                    model_name="Facenet512",
+                                    detector_backend="skip",
+                                    enforce_detection=False
+                                )
+                                face_embedding = face_result[0]["embedding"]
+                            except Exception:
+                                os.remove(face_crop_path)
+                                continue
+
+                            os.remove(face_crop_path)
+
+                            best_match = None
+                            best_score = 0
+
+                            for person in face_db:
+                                score = best_score_against_person(face_embedding, person)
+                                if score > best_score:
+                                    best_score = score
+                                    best_match = person
+
+                            if best_score >= 50 and best_match is not None:
+                                matches_found.append({
+                                    "person":    best_match,
+                                    "score":     best_score,
+                                    "bbox":      (x, y, w, h),
+                                    "face_crop": img_np_orig[y:y+h, x:x+w].copy()
+                                })
+
+                        for f in [temp_search, temp_enhanced]:
+                            if os.path.exists(f):
+                                os.remove(f)
+
+                    # Draw boxes
+                    output_img = img_bgr_orig.copy()
+
+                    for match in matches_found:
+                        x, y, w, h = match["bbox"]
+                        score = match["score"]
+                        name  = match["person"]["name"]
+
+                        cv2.rectangle(output_img, (x, y), (x+w, y+h), (0, 255, 0), 3)
+                        label = f"{name} {score}%"
+                        (lw, lh), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+                        cv2.rectangle(output_img, (x, max(y-30, 0)), (x+lw+6, max(y, 30)), (0, 255, 0), -1)
+                        cv2.putText(output_img, label, (x+3, max(y-8, 18)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+
+                    output_rgb = cv2.cvtColor(output_img, cv2.COLOR_BGR2RGB)
+
+                    st.subheader("Scan Result")
+                    st.image(output_rgb, use_container_width=True)
+
+                    if len(matches_found) == 0:
+                        st.info("No matches found in the database.")
+                        st.caption("Tip: register more photos of the same person from different angles.")
+                    else:
+                        st.subheader(f"🚨 {len(matches_found)} Match(es) Found")
+
+                        for match in sorted(matches_found, key=lambda x: x["score"], reverse=True):
+                            person     = match["person"]
+                            score      = match["score"]
+                            st.metric("Match Score", f"{score}%")
+
+                            with st.container(border=True):
+                                col_detected, col_registered, col_info = st.columns([1, 1, 2])
+
+                                with col_detected:
+                                    st.caption("Detected Face")
+                                    st.image(match["face_crop"], use_container_width=True)
+
+                                with col_registered:
+                                    st.caption("Registered Photo")
+                                    db_img = Image.open(io.BytesIO(person["photo"]))
+                                    st.image(db_img, use_container_width=True)
+
+                                with col_info:
+                                    st.markdown(f"### {person['name']}")
+                                    st.markdown(f"**Criminal ID:** {person['id']}")
+                                    st.markdown(f"**Crime Type:** {person['crime']}")
+                                    st.markdown(f"**Notes:** {person['notes']}")
+                                    st.divider()
+                                    st.markdown(f"**Match Score:** `{score}%`")
+
+                except Exception as e:
+                    st.error(f"Error processing image: {e}")
+                    for f in os.listdir("."):
+                        if f.startswith(("temp_search", "temp_enhanced", "temp_reg", "temp_face", "temp_emb")):
+                            try:
+                                os.remove(f)
+                            except:
+                                pass
 # =====================
 # DATASET EXPLORER
 # =====================
